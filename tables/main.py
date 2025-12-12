@@ -1,7 +1,6 @@
 import os
 import cv2
 from PIL import Image
-import pytesseract
 import matplotlib.pyplot as plt
 from .td import TableDetector
 from .tsr import get_rows_from_yolo, get_cols_from_tatr, get_cells_from_rows_cols, get_rows_from_tatr
@@ -10,75 +9,124 @@ from .sprint import get_logical_structure, align_otsl_from_rows_cols, convert_to
 from bs4 import BeautifulSoup
 import pathlib
 import torch
+import easyocr
+import numpy as np
+import re
 
 CURRENT_DIR = pathlib.Path(__file__).parent.absolute()
 
-def get_cell_ocr(img, bbox, lang):
-    cell_img = img[bbox[1]:bbox[3], bbox[0]:bbox[2]]
-    cell_pil_img = Image.fromarray(cell_img)
-    ocr_result = pytesseract.image_to_string(cell_pil_img, config='--psm 6', lang = lang)
-    ocr_result = ocr_result.replace("\n", " ")
-    ocr_result = ocr_result[:-1]
-    return ocr_result
+def get_cell_ocr(img, bbox, lang,reader):
+    try:
+        cell_img = img[bbox[1]:bbox[3], bbox[0]:bbox[2]]
+
+        if cell_img.size == 0:
+            return ""
+
+        # Preprocess for better OCR
+        if len(cell_img.shape) == 3:
+            gray = cv2.cvtColor(cell_img, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = cell_img
+
+        # Apply adaptive thresholding
+        thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
+
+        cell_pil_img = Image.fromarray(thresh)
+        cell_array = np.array(cell_pil_img)
+        result = reader.readtext(cell_array, detail=0, paragraph=False)
+
+        if not result:
+            return ""
+
+        ocr_result = "\n".join(result).strip()
+        return ocr_result
+
+    except Exception as e:
+        print(f"OCR error for bbox {bbox}: {e}")
+        return ""
+
 
 def perform_td(image_path):
     image = cv2.imread(image_path)
     table_det = TableDetector()
-    return table_det.predict(image = image)
+    return table_det.predict(image=image)
 
-def perform_tsr(img_file, x1, y1, struct_only, lang = 'eng'):
+
+def perform_tsr(img_file, x1, y1, struct_only, lang, reader):
+    print(f"Processing table image: {img_file}")
+
     rows = get_rows_from_tatr(img_file)
     cols = get_cols_from_tatr(img_file)
     print('Physical TSR')
     print(str(len(rows)) + ' rows detected')
     print(str(len(cols)) + ' cols detected')
+
+    # Debug: Save visualization
+    if len(rows) > 0 or len(cols) > 0:
+        debug_img = cv2.imread(img_file)
+        for row in rows:
+            x1_r, y1_r, x2_r, y2_r = map(int, row)
+            cv2.rectangle(debug_img, (x1_r, y1_r), (x2_r, y2_r), (0, 0, 255), 2)
+        for col in cols:
+            x1_c, y1_c, x2_c, y2_c = map(int, col)
+            cv2.rectangle(debug_img, (x1_c, y1_c), (x2_c, y2_c), (255, 0, 0), 2)
+        cv2.imwrite("debug_rows_cols.jpg", debug_img)
+
+    if len(rows) == 0 or len(cols) == 0:
+        print("WARNING: No rows or columns detected!")
+
     rows, cols = order_rows_cols(rows, cols)
-    ## Extracting Grid Cells
+
+    # Extracting Grid Cells
     cells = get_cells_from_rows_cols(rows, cols)
-    ## Corner case if no cells detected
+
+    # Corner case if no cells detected
     if len(cells) == 0 or len(rows) == 0 or len(cols) == 0:
         print('No Physical Structure')
         table_img = cv2.imread(img_file)
+        if table_img is None:
+            html_string = f'<table border=1><tr><td title="bbox {x1} {y1} {x1 + 100} {y1 + 50}">Error: Could not read image</td></tr></table>'
+            soup = BeautifulSoup(html_string, 'html.parser')
+            return soup, []
         h, w, c = table_img.shape
         bbox = [0, 0, w, h]
-        text = get_cell_ocr(table_img, bbox, lang)
-        html_string = f'<table border = 1><tr><td title="bbox {x1} {y1} {x1 + w} {y1 + h}">' + text + '</td></tr></table>'
-        soup = BeautifulSoup(html_string)
+        text = get_cell_ocr(table_img, bbox, lang, reader)
+        html_string = f'<table border=1><tr><td title="bbox {x1} {y1} {x1 + w} {y1 + h}">' + text + '</td></tr></table>'
+        soup = BeautifulSoup(html_string, 'html.parser')
         return soup, []
+
     print('Logical TSR')
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+    # Use sprint's get_logical_structure function
     otsl_string = get_logical_structure(img_file, device)
-    #otsl_string = 'FFLLNEFLFNFFFFNFFFFNUFFFNUFFFNFFFFN'
+
+    # Use sprint's align_otsl_from_rows_cols function
     corrected_otsl = align_otsl_from_rows_cols(otsl_string, len(rows), len(cols))
-    # Correction
+
+    # Correction - normalize all cell types to 'C'
     corrected_otsl = corrected_otsl.replace("E", "C")
     corrected_otsl = corrected_otsl.replace("F", "C")
+
     print('OTSL => ' + otsl_string)
     print("Corrected OTSL => " + corrected_otsl)
+
+    # Use sprint's convert_to_html function
     html_string, struc_cells = convert_to_html(corrected_otsl, len(rows), len(cols), cells)
-
-    ## Visualize Rows and Columns
-    # row_image = draw_bboxes(img_file, rows, color=(255, 66, 55), thickness=2)
-    # cols_image = draw_bboxes(img_file, cols, color=(22, 44, 255), thickness=2)
-    # cv2.imwrite('rows.jpg', row_image)
-    # cv2.imwrite('cols.jpg', cols_image)
-
-    ## Visualize Cells
-    # cell_image = draw_bboxes(img_file, struc_cells, color = (23, 255, 45), thickness = 1)
-    # cv2.imwrite('cell.jpg', cell_image)
 
     # Parse the HTML
     soup = BeautifulSoup('<html>' + html_string + '</html>', 'html.parser')
 
-    # Do this if struct_only flag is FALSE
-    if struct_only == False:
+    # Do OCR if struct_only flag is FALSE
+    if not struct_only:
         cropped_img = cv2.imread(img_file)
         for bbox in soup.find_all('td'):
-            # Replace the content inside the div with its 'title' attribute value
+            # Replace the content inside the td with OCR result
             ocr_bbox = bbox['title'].split(' ')[1:]
             ocr_bbox = list(map(int, ocr_bbox))
-            bbox.string = get_cell_ocr(cropped_img, ocr_bbox, lang)
-            # Correct wrt table coordinates
+            bbox.string = get_cell_ocr(cropped_img, ocr_bbox, lang, reader)
+
+            # Correct coordinates relative to table position
             ocr_bbox[0] += x1
             ocr_bbox[1] += y1
             ocr_bbox[2] += x1
@@ -87,32 +135,64 @@ def perform_tsr(img_file, x1, y1, struct_only, lang = 'eng'):
 
     return soup, struc_cells
 
-def get_full_page_hocr(img_file, lang):
-    tabledata = get_table_hocrs(img_file)
+
+def get_full_page_hocr(img_file, lang, reader):
+    tabledata = get_table_hocrs(img_file, lang, reader)
     finalimgtoocr = img_file
-    # Hide all tables from images before perfroming recognizing text
+
+    # Hide all tables from images before performing text recognition
     if len(tabledata) > 0:
         img = cv2.imread(img_file)
         for entry in tabledata:
             bbox = entry[1]
-            tab_x = bbox[0]
-            tab_y = bbox[1]
-            tab_x2 = bbox[2]
-            tab_y2 = bbox[3]
-            img_x = int(tab_x)
-            img_y = int(tab_y)
-            img_x2 = int(tab_x2)
-            img_y2 = int(tab_y2)
+            tab_x, tab_y, tab_x2, tab_y2 = bbox
+            img_x, img_y, img_x2, img_y2 = int(tab_x), int(tab_y), int(tab_x2), int(tab_y2)
             cv2.rectangle(img, (img_x, img_y), (img_x2, img_y2), (255, 0, 255), -1)
         finalimgfile = img_file[:-4] + '_filtered.jpg'
         cv2.imwrite(finalimgfile, img)
         finalimgtoocr = finalimgfile
 
-    # Now we detect text using Tesseract
-    hocr = pytesseract.image_to_pdf_or_hocr(finalimgtoocr, lang=lang, extension='hocr')
-    soup = BeautifulSoup(hocr, 'html.parser')
+    # EasyOCR output with bounding boxes
+    result = reader.readtext(finalimgtoocr, detail=1, paragraph=False)
 
-    # Adding table hocr in final hocr at proper position
+    # Basic XHTML HOCR template
+    soup = BeautifulSoup("""
+        <html xmlns="http://www.w3.org/1999/xhtml">
+        <head>
+          <title>EasyOCR HOCR</title>
+          <meta http-equiv="Content-Type" content="text/html;charset=utf-8"/>
+        </head>
+        <body>
+          <div class='ocr_page' id='page_1' title='bbox 0 0 1000 1000'>
+            <div class='ocr_carea' id='block_1'>
+              <p class='ocr_par' id='par_1'>
+              </p>
+            </div>
+          </div>
+        </body>
+        </html>
+        """, "html.parser")
+
+    # Add EasyOCR spans inside <p>
+    p_tag = soup.find('p', {'id': 'par_1'})
+
+    for i, (bbox, text, _) in enumerate(result):
+        (x1, y1), (x2, y2), (x3, y3), (x4, y4) = bbox
+        left = int(min(x1, x4))
+        top = int(min(y1, y2))
+        right = int(max(x2, x3))
+        bottom = int(max(y3, y4))
+
+        span = soup.new_tag('span', attrs={
+            'class': 'ocrx_word',
+            'id': f'word_{i + 1}',
+            'title': f'bbox {left} {top} {right} {bottom}'
+        })
+        span.string = text
+        p_tag.append(span)
+        p_tag.append(' ')  # Add space between words
+
+    # Adding table HOCR in final HOCR at proper position
     if len(tabledata) > 0:
         for entry in tabledata:
             tab_element = entry[0]
@@ -128,35 +208,65 @@ def get_full_page_hocr(img_file, lang):
     return soup
 
 
-def get_table_hocrs(image_file, lang = 'eng'):
+def get_table_hocrs(image_file, lang, reader):
     final_hocrs = []
-    image = cv2.imread(image_file)
-    dets = perform_td(image_file)
-    print(str(len(dets)) + ' tables detected')
-    for det in dets:
-        x1, y1, x2, y2 = map(int, det)  # Convert coordinates to integers
-        tab_box = [x1, y1, x2, y2]
-        cropped_img = image[y1:y2, x1:x2]  # Crop the image using the bounding box
-        plt.imsave("temp.jpg", cropped_img)
-        img_path = "temp.jpg"
-        hocr_string, struct_cells = perform_tsr(img_path, x1, y1, False, lang)
-        final_hocrs.append([hocr_string, tab_box])
+    try:
+        image = cv2.imread(image_file)
+        if image is None:
+            print(f"Error: Could not load image {image_file}")
+            return []
+
+        print(f"Processing image: {image_file} (shape: {image.shape})")
+
+        dets = perform_td(image_file)
+        print(str(len(dets)) + ' tables detected')
+
+        # Debug: Visualize detected tables
+        if len(dets) > 0:
+            debug_img = image.copy()
+            for i, det in enumerate(dets):
+                x1, y1, x2, y2 = map(int, det)
+                cv2.rectangle(debug_img, (x1, y1), (x2, y2), (0, 255, 0), 3)
+                cv2.putText(debug_img, f"Table {i}", (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            cv2.imwrite("detected_tables.jpg", debug_img)
+
+        for i, det in enumerate(dets):
+            try:
+                x1, y1, x2, y2 = map(int, det)
+                print(f"Processing table {i + 1}: bbox({x1}, {y1}, {x2}, {y2})")
+
+                # Validate bounding box
+                if x2 <= x1 or y2 <= y1:
+                    print(f"Invalid bounding box for table {i + 1}")
+                    continue
+
+                tab_box = [x1, y1, x2, y2]
+                cropped_img = image[y1:y2, x1:x2]
+
+                if cropped_img.size == 0:
+                    print(f"Empty crop for table {i + 1}")
+                    continue
+
+                plt.imsave("temp.jpg", cropped_img)
+                img_path = "temp.jpg"
+                hocr_string, struct_cells = perform_tsr(img_path, x1, y1, False, lang, reader)
+                final_hocrs.append([hocr_string, tab_box])
+
+            except Exception as e:
+                print(f"Error processing table {i + 1}: {e}")
+                continue
+
+    except Exception as e:
+        print(f"Error in get_table_hocrs: {e}")
+        return []
 
     return final_hocrs
 
-if __name__=="__main__":
+
+if __name__ == "__main__":
     print()
-    # Try TD Call
-    # tabs = perform_td('samples/page.png')
-    # print(tabs)
-
-    # Try Apps call
-    # hocr = get_full_page_hocr('samples/page.png', 'eng')
-    # print(hocr)
-
     # Try TSR Call
-    img_path = "samples/cropped_img_2.jpg"
-    hocr_string = perform_tsr(img_path, 0, 0, struct_only = True)
+    img_path = r"C:\Users\91736\Downloads\1.jpg"
+    hocr_string = perform_tsr(img_path, 0, 0, True, lang, reader)
     print(hocr_string)
-
 

@@ -177,7 +177,9 @@ def get_logical_structure(img_file, device):
     input_img = torch.stack([img])
 
     # if not torch.device("cpu"):
-    input_img = input_img.to(torch.device('cuda:0'))
+    #input_img = input_img.to(torch.device('cuda:0'))
+    device1 = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    input_img = input_img.to(device1)
 
     # Infer
     pred = model(input_img, None, return_preds=True)

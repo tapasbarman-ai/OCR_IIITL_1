@@ -2,7 +2,6 @@ import streamlit as st
 from perform_ocr import pdf_to_txt
 import zipfile, os
 from config import input_dir
-import pytesseract
 
 
 def save_uploaded_file(uploadedfile):
@@ -19,9 +18,6 @@ enable_tables = st.selectbox("Do you want to preserve tables ?", (True, False))
 enable_equations = st.selectbox("Do you want to retrieve equations ?", (True, False))
 enable_figures = st.selectbox("Do you want to extract figures ?", (True, False))
 language = st.text_input(label= "Enter language here", value="eng")
-langs = pytesseract.get_languages()
-avail_langs = 'Available languages are : ' + str(langs)
-st.text(avail_langs)
 if len(outputsetname) and len(input_file.name):
     go = st.button("Get OCR")
     if go:

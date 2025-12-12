@@ -1,0 +1,33 @@
+# Virtual Environment
+.venv/
+.venv_old/
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Large Models (>100MB)
+tables/model/figure-detector-publ-mask-rcnn.pth
+tables/model/sprint.pt
+# Ignore all large .pth and .pt files in models if they are downloaded
+# *.pth
+# *.pt
+
+# OS generated files
+.DS_Store
+Thumbs.db
+ios/
+
+# Uploads and Outputs
+uploads/
+data/output/
+reports/
+*.json
+*.jpg
+*.zip
